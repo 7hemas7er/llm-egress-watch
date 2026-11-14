@@ -261,3 +261,24 @@ def test_inferred_names_do_not_decide_the_verdict(tmp_path):
     assert rep.judge(rows[1], es)[1] == rep.UNEXPECTED
     groups = rep.group(rows, es, False)
     assert [k for k in groups] == [("evil", "ollama.com", rep.UNEXPECTED)] and groups[("evil", "ollama.com", rep.UNEXPECTED)]["inferred"]
+
+
+def test_container_facing_interfaces_are_not_trusted_automatically(monkeypatch, tmp_path, capsys):
+    (tmp_path / "br0" / "brif").mkdir(parents=True)
+    (tmp_path / "br0" / "brif" / "eth0").touch()
+    (tmp_path / "br1" / "brif").mkdir(parents=True)
+    (tmp_path / "br1" / "brif" / "vnet3").touch()
+    assert not rec.container_facing("br0", str(tmp_path))          # bridge over a physical NIC only
+    assert rec.container_facing("br1", str(tmp_path))              # hypervisor bridge with a VM port
+    assert rec.container_facing("docker0") and rec.container_facing("br-1a2b3c")
+    assert not rec.container_facing("eth0", str(tmp_path))
+
+    routes = {("route", "show", "default"): {"eth0"}, ("-6", "route", "show", "default"): set(),
+              ("route", "get", "172.17.0.5"): {"docker0"}}
+    monkeypatch.setattr(rec, "route_devices", lambda args: routes.get(tuple(args), set()))
+    monkeypatch.setattr(rec, "warned", set())
+    monkeypatch.delenv("EGRESS_TRUSTED_IFACES", raising=False)
+    assert rec.load_trusted_ifaces({"172.17.0.5"}) == {"lo", "eth0"}  # Pi-hole in a Docker bridge
+    assert "docker0" in capsys.readouterr().err
+    monkeypatch.setenv("EGRESS_TRUSTED_IFACES", "docker0")
+    assert rec.load_trusted_ifaces({"172.17.0.5"}) == {"lo", "eth0", "docker0"}

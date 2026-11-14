@@ -74,6 +74,9 @@ NOT_INTERNET += [ipaddress.ip_network(r.strip(), strict=False)
                  for r in os.environ.get("EGRESS_INTERNAL_NETS", "").split(",") if r.strip()]
 
 LOOPBACK = [ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128")]
+# Interfaces never trusted automatically, even when a route says so: container and VM plumbing.
+VIRTUAL_IFACES = re.compile(r"^(docker|br-|veth|virbr|vnet|cni|flannel|podman|cali|lxc|lxd|tap|kube|vxlan|weave|cilium)")
+VIRTUAL_PORTS = re.compile(r"^(veth|tap|vnet|vif)")
 
 lock = threading.Lock()
 resolvers = set()      # DNS servers this host is configured to use
@@ -129,14 +132,38 @@ def route_devices(args):
     return set(re.findall(r"\bdev (\S+)", out))
 
 
+def container_facing(name, sysfs="/sys/class/net"):
+    """True for container or VM interfaces, and for bridges with a veth/tap/vnet port (a Pi-hole in a
+    Docker bridge, a hypervisor uplink bridge): whoever sits on those ports can forge answers."""
+    if VIRTUAL_IFACES.match(name):
+        return True
+    try:
+        return any(VIRTUAL_PORTS.match(port) for port in os.listdir(os.path.join(sysfs, name, "brif")))
+    except OSError:
+        return False
+
+
+warned = set()
+
+
 def load_trusted_ifaces(servers):
+    """lo, plus the interfaces of the default routes and of the routes to the resolvers, minus the
+    container-facing ones; EGRESS_TRUSTED_IFACES adds interfaces on purpose, container-facing or not."""
     found = {"lo"}
-    found |= route_devices(["route", "show", "default"]) | route_devices(["-6", "route", "show", "default"])
+    auto = route_devices(["route", "show", "default"]) | route_devices(["-6", "route", "show", "default"])
     for ip in servers:
         if not ip.startswith("127.") and ip != "::1":
-            found |= route_devices(["route", "get", ip])
-    found |= {x.strip() for x in os.environ.get("EGRESS_TRUSTED_IFACES", "").split(",") if x.strip()}
-    return found
+            auto |= route_devices(["route", "get", ip])
+    explicit = {x.strip() for x in os.environ.get("EGRESS_TRUSTED_IFACES", "").split(",") if x.strip()}
+    for name in sorted(auto - explicit):
+        if container_facing(name):
+            if name not in warned:
+                warned.add(name)
+                print(f"not trusting DNS answers on {name}: it faces containers or VMs. If your resolver "
+                      f"really lives there, set EGRESS_TRUSTED_IFACES={name}", file=sys.stderr, flush=True)
+        else:
+            found.add(name)
+    return found | explicit
 
 
 def trusted_dns_source(ip):
