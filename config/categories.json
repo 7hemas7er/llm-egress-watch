@@ -18,7 +18,7 @@
     {"id": "telemetry", "name": "Telemetry and analytics", "attention": true,
      "domains": ["datadoghq.com", "datadoghq.eu", "sentry.io", "posthog.com", "statsig.com", "statsigapi.net", "segment.io", "segment.com",
                  "mixpanel.com", "amplitude.com", "google-analytics.com", "analytics.google.com", "googletagmanager.com", "scarf.sh",
-                 "stats.vllm.ai", "honeycomb.io", "newrelic.com", "nr-data.net", "bugsnag.com", "launchdarkly.com", "growthbook.io",
+                 "stats.vllm.ai", "telemetry.qdrant.io", "honeycomb.io", "newrelic.com", "nr-data.net", "bugsnag.com", "launchdarkly.com", "growthbook.io",
                  "telemetry.n8n.io", "ph.n8n.io", "telemetry.mozilla.org"]},
     {"id": "models", "name": "Models and weights",
      "domains": ["ollama.com", "ollama.ai", "huggingface.co", "hf.co", "cloudflarestorage.com", "civitai.com"]},
