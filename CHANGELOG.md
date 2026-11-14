@@ -12,3 +12,7 @@ First release.
   self-contained HTML page.
 - Example `watched.json` for Ollama, vLLM, llama.cpp, ComfyUI and Open WebUI; local categories
   for Chinese clouds, telemetry, model hubs, cloud AI, code hosting and more.
+- Hardening before release: DNS answers trusted only from configured resolvers and not from
+  container interfaces; port 53 to other servers, and UDP ports 0 and 65535, are recorded; `script`
+  and `process` also match the parents of the process; inferred names never decide a verdict;
+  records of processes that exited before attribution are flagged.

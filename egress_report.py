@@ -36,6 +36,7 @@ DEFAULT_LOG_DIR = os.environ.get("EGRESS_LOG_DIR", "/var/log/llm-egress-watch")
 DEFAULT_STATE = os.environ.get("EGRESS_STATE", os.path.join(
     os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "llm-egress-watch", "alerted.json"))
 FIELDS = ("unit", "container", "image", "exe", "cwd", "script", "process", "comm")
+INHERITED = ("script", "process")   # also matched against the parents of the process
 UNEXPECTED, WATCH, EXPECTED, UNWATCHED = "unexpected", "watch", "expected", "unwatched"
 SERVICE = "llm-egress-watch"
 
@@ -63,9 +64,17 @@ def load_watched(path):
     return entries
 
 
+def field_matches(r, k, rx):
+    if rx.search(r.get(k) or ""):
+        return True
+    return k in INHERITED and any(rx.search(p.get(k) or "") for p in r.get("parents", []))
+
+
 def entry_for(r, entries):
+    """First entry whose patterns all match. script and process also match any parent, so a tool an
+    agent spawns (curl, a shell) is judged as the agent."""
     for e in entries:
-        if all(x.search(r.get(k) or "") for k, x in e["_re"].items()):
+        if all(field_matches(r, k, x) for k, x in e["_re"].items()):
             return e
     return None
 
@@ -140,7 +149,8 @@ def read_log(log_dir, days):
                         continue
     except PermissionError:
         raise SystemExit(f"cannot read {log_dir}: add yourself to the group that owns it (default adm) or use sudo")
-    # an address that has a name in another line has it here too (DNS cache)
+    # A name seen for the same address elsewhere (another line, the recorder's DNS map) is shown, but as
+    # "name_inferred": it may have been resolved by another process or long after, so verdicts ignore it.
     names = {r["ip"]: r["name"] for r in rows if r.get("name")}
     try:
         with open(os.path.join(log_dir, "dns-names.json")) as f:
@@ -150,7 +160,7 @@ def read_log(log_dir, days):
         pass
     for r in rows:
         if not r.get("name") and r["ip"] in names:
-            r["name"] = names[r["ip"]]
+            r["name_inferred"] = names[r["ip"]]
     return rows
 
 
@@ -179,8 +189,11 @@ def group(rows, entries, everything):
         who, verdict, e = judge(r, entries)
         if not e and not everything:
             continue
-        dest = r.get("name") or r["ip"]
-        g = groups.setdefault((who, dest, verdict), {"n": 0, "first": r["t"], "last": r["t"], "ports": set(), "ips": set()})
+        dest = r.get("name") or r.get("name_inferred") or r["ip"]
+        g = groups.setdefault((who, dest, verdict), {"n": 0, "first": r["t"], "last": r["t"], "ports": set(), "ips": set(),
+                                                     "inferred": False, "gone": False})
+        g["inferred"] = g["inferred"] or bool(r.get("name_inferred"))
+        g["gone"] = g["gone"] or bool(r.get("gone"))
         g["n"] += 1 + r.get("skipped", 0)
         g["last"] = max(g["last"], r["t"])
         g["first"] = min(g["first"], r["t"])
@@ -200,8 +213,10 @@ def recorder_status(log_dir):
         return f"cannot read {p}: add yourself to the group that owns it (default adm)", {}
     except (OSError, ValueError):
         return f"no status.json in {log_dir}: systemctl status {SERVICE}", {}
+    if s.get("stopped"):
+        return f"recorder stopped at {s['stopped']}: systemctl status {SERVICE}", s
     if age > 180:
-        return f"recorder stopped {int(age)}s ago: systemctl status {SERVICE}", s
+        return f"recorder silent for {int(age)}s: systemctl status {SERVICE}", s
     if not s.get("probe_alive"):
         return f"the bpftrace probe is not running: journalctl -u {SERVICE} -n 30", s
     if not s.get("dns_alive"):
@@ -263,7 +278,8 @@ def build_data(entries, a, days):
         unnamed = dest in g["ips"]
         rows.append({"who": who, "dest": dest, "verdict": verdict, "n": g["n"], "ports": sorted(g["ports"]),
                      "first": g["first"], "last": g["last"], "alerted": f"{who} -> {dest}" in state,
-                     "unnamed": unnamed, "cat": category(dest, unnamed, domains, tlds)})
+                     "unnamed": unnamed, "inferred": g["inferred"], "gone": g["gone"],
+                     "cat": category(dest, unnamed, domains, tlds)})
     rows.sort(key=lambda r: (r["who"], -r["n"]))
     keys = {UNEXPECTED: "unexpected", WATCH: "watch", EXPECTED: "expected", UNWATCHED: "other"}
     per_day = {}
@@ -340,6 +356,8 @@ def table(entries, a):
     print(f"{'who':<24} {'destination':<44} {'ports':<16} {'n':>5}  {'first':<11} {'last':<11} verdict")
     for (who, dest, verdict), g in sorted(groups.items(), key=lambda x: (order[x[0][2]], x[0][0], -x[1]["n"])):
         note = verdict + (" (already alerted)" if verdict == UNEXPECTED and f"{who} -> {dest}" in state else "")
+        note += " [name inferred]" if g["inferred"] else ""
+        note += " [exited before attribution]" if g["gone"] else ""
         print(f"{who[:24]:<24} {dest[:44]:<44} {','.join(sorted(g['ports']))[:16]:<16} {g['n']:>5}  "
               f"{g['first'][5:16]:<11} {g['last'][5:16]:<11} {note}")
 

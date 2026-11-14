@@ -159,6 +159,8 @@ details.others > summary { cursor: pointer; font-weight: 600; margin: 32px 0 10p
     var c = el("div", "conn");
     var name = el("span", "dest", r.dest);
     if (r.unnamed) name.appendChild(el("span", "tag", "no DNS name"));
+    if (r.inferred) name.appendChild(el("span", "tag", "name inferred, not used for the verdict"));
+    if (r.gone) name.appendChild(el("span", "tag", "exited before attribution"));
     if (r.bad || r.verdict === "unexpected") name.appendChild(el("span", "tag bad", r.alerted ? "unexpected, already alerted" : "unexpected"));
     c.appendChild(name);
     var t = el("span", "times");
@@ -323,7 +325,8 @@ details.others > summary { cursor: pointer; font-weight: 600; margin: 32px 0 10p
       d.rows.forEach(function (r) {
         if (scope === "watched" && r.verdict === "unwatched") return;
         var x = dests[r.dest] || (dests[r.dest] = { dest: r.dest, cat: r.cat, n: 0, who: [], first: r.first, last: "",
-          unnamed: r.unnamed, bad: false, alerted: true, ports: [] });
+          unnamed: r.unnamed, inferred: false, gone: false, bad: false, alerted: true, ports: [] });
+        x.inferred = x.inferred || r.inferred; x.gone = x.gone || r.gone;
         x.n += r.n; total += r.n;
         if (x.who.indexOf(r.who) < 0) x.who.push(r.who);
         if (r.last > x.last) x.last = r.last;

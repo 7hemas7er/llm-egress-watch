@@ -22,10 +22,21 @@ Environment:
   EGRESS_RETENTION_DAYS  default 90
   EGRESS_INTERNAL_NETS   extra comma-separated CIDRs to treat as non-internet (e.g. your public IPv6 LAN)
   EGRESS_PROBE           path of the bpftrace program, default connect.bt next to this file
+  EGRESS_RESOLVERS       extra comma-separated DNS servers to trust, besides those in /etc/resolv.conf
+                         and /run/systemd/resolve/resolv.conf
+
+DNS answers are trusted only when they come from a configured resolver (or loopback, the local stub)
+and arrive on an interface that is not a container bridge or veth: a container can forge packets on
+its own interface (Docker grants CAP_NET_RAW by default), so a fake "ollama.com = my address" answer
+must not be able to rename its own traffic. Connections to port 53 are recorded like any other,
+except those to the configured resolvers: a process talking to a DNS server of its choice is news.
 
 Limits: a UDP sendto() without connect() is not seen; a UDP connect() states an intention, it does
 not prove a packet left (curl and browsers do it towards :443 just to pick an address); a name
-resolved through encrypted DNS inside the process shows up as an address without a name.
+resolved through encrypted DNS inside the process shows up as an address without a name. Names are
+host-wide, not per process. Attribution beyond the cgroup (process, script, parents) is read from
+/proc right after the event: a process that exits at once keeps only its cgroup and thread name.
+Root, or anything with CAP_NET_RAW or CAP_BPF on the host itself, can blind or fool the recorder.
 """
 import grp
 import ipaddress
@@ -56,13 +67,19 @@ NOT_INTERNET = [ipaddress.ip_network(r) for r in (
 NOT_INTERNET += [ipaddress.ip_network(r.strip(), strict=False)
                  for r in os.environ.get("EGRESS_INTERNAL_NETS", "").split(",") if r.strip()]
 
+# Interfaces where DNS answers are not trusted: container-facing bridges and veths.
+UNTRUSTED_IFACES = re.compile(r"^(docker|br-|veth|virbr|vnet|cni|flannel|podman|cali|lxc|lxd|tap|kube)")
+LOOPBACK = [ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128")]
+
 lock = threading.Lock()
+resolvers = set()      # DNS servers this host is configured to use
+ifnames = {}           # interface index -> name
 pending = []           # (due time, record) waiting for NAME_WAIT before being written
 names = {}             # ip -> (name asked to DNS, when)
 seen = {}              # key -> [last written, skipped]
 cgroup_paths = {}      # cgroup id (inode) -> path
 containers = {}        # container id -> (name, image)
-counters = {"connections": 0, "internet": 0, "written": 0, "dns": 0, "started": time.time()}
+counters = {"connections": 0, "internet": 0, "written": 0, "dns": 0, "dns_rejected": 0, "started": time.time()}
 stop = threading.Event()
 
 
@@ -82,6 +99,43 @@ def normalize(ip):
         return str(a.ipv4_mapped) if a.version == 6 and a.ipv4_mapped else str(a)
     except ValueError:
         return ip
+
+
+def load_resolvers():
+    found = set()
+    for path in ("/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"):
+        try:
+            with open(path) as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[0] == "nameserver":
+                        found.add(normalize(parts[1].split("%")[0]))
+        except OSError:
+            pass
+    found |= {normalize(x.strip()) for x in os.environ.get("EGRESS_RESOLVERS", "").split(",") if x.strip()}
+    return found
+
+
+def trusted_dns_source(ip):
+    if ip in resolvers:
+        return True
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(a in n for n in LOOPBACK if n.version == a.version)
+
+
+def ifname(index):
+    if index not in ifnames:
+        ifnames.clear()
+        for n in os.listdir("/sys/class/net"):
+            try:
+                with open(f"/sys/class/net/{n}/ifindex") as f:
+                    ifnames[int(f.read())] = n
+            except (OSError, ValueError):
+                pass
+    return ifnames.get(index, "")
 
 
 def is_v4_mapped(ip):
@@ -143,6 +197,39 @@ def program_paths(argv):
     return scripts[0] if scripts else None
 
 
+def stat_of(pid):
+    """(process name, parent pid) from /proc/<pid>/stat; the name may contain spaces and parentheses."""
+    with open(f"/proc/{pid}/stat") as f:
+        s = f.read()
+    end = s.rfind(")")
+    return s[s.find("(") + 1:end], int(s[end + 2:].split()[1])
+
+
+def parents(pid, depth=5):
+    """Process name and script of the ancestors, nearest first: a tool an agent runs (curl, a shell)
+    is attributed to the agent too. Stops at pid 1 and at systemd user managers."""
+    out = []
+    try:
+        _, ppid = stat_of(pid)
+        while ppid > 1 and len(out) < depth:
+            name, next_ppid = stat_of(ppid)
+            if name == "systemd":
+                break
+            p = {"process": name}
+            try:
+                with open(f"/proc/{ppid}/cmdline", "rb") as f:
+                    script = program_paths(f.read().decode("utf-8", "replace").split("\0"))
+                if script:
+                    p["script"] = script
+            except OSError:
+                pass
+            out.append(p)
+            ppid = next_ppid
+    except (OSError, ValueError, IndexError):
+        pass
+    return out
+
+
 def who(pid, cgid):
     r = {}
     cg = cgroup_path(cgid, pid)
@@ -162,7 +249,10 @@ def who(pid, cgid):
         with open(f"/proc/{pid}/comm") as f:
             r["process"] = f.read().strip()        # process name; "comm" is the thread's
     except OSError:
-        pass
+        r["gone"] = True                           # exited before attribution: only cgroup and comm
+    ps = parents(pid)
+    if ps:
+        r["parents"] = ps
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
             script = program_paths(f.read().decode("utf-8", "replace").split("\0"))
@@ -247,11 +337,14 @@ def event(proto, pid, cgid, uid, ip, port, comm, write=defer):
     counters["connections"] += 1
     if is_internal(ip):
         return None
-    # DNS; UDP connects to port 0 (glibc) or 65535 (musl), which getaddrinfo uses to sort addresses
-    # without sending anything; and v4-mapped UDP connects, reported again through the IPv4 path
-    if proto == "udp" and (port in (53, 0, 65535) or is_v4_mapped(ip)):
+    # v4-mapped UDP connects are reported a second time through the IPv4 path: keep that one
+    if proto == "udp" and is_v4_mapped(ip):
         return None
     ip = normalize(ip)
+    # DNS to the configured resolvers only. Ports 0 and 65535, which getaddrinfo uses to sort addresses,
+    # are recorded too: a connected UDP socket can send to port 0, so skipping them would be a blind spot
+    if port == 53 and ip in resolvers:
+        return None
     counters["internet"] += 1
     r = {"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "proto": proto, "ip": ip, "port": port,
          "pid": pid, "uid": uid, "comm": comm}
@@ -357,6 +450,31 @@ def dns_answer(d):
     return out
 
 
+def dns_packet(pkt, linktype):
+    """One captured packet: trusted only from a configured resolver or loopback, and (with SLL2, which
+    carries the interface) not from a container bridge or veth. Returns what dns_answer() returned."""
+    if linktype == 276:
+        if UNTRUSTED_IFACES.match(ifname(struct.unpack("!I", pkt[4:8])[0])):
+            counters["dns_rejected"] = counters.get("dns_rejected", 0) + 1
+            return []
+        ipp = pkt[20:]
+    else:
+        ipp = pkt[16:]
+    if not ipp:
+        return []
+    v = ipp[0] >> 4
+    if v == 4:
+        src, udp = str(ipaddress.ip_address(ipp[12:16])), (ipp[0] & 0x0F) * 4
+    elif v == 6:
+        src, udp = str(ipaddress.ip_address(ipp[8:24])), 40
+    else:
+        return []
+    if not trusted_dns_source(normalize(src)):
+        counters["dns_rejected"] = counters.get("dns_rejected", 0) + 1
+        return []
+    return dns_answer(ipp[udp + 8:])
+
+
 def read_dns():
     while not stop.is_set():
         p = subprocess.Popen(["tcpdump", "-i", "any", "-U", "-n", "-s", "0", "-w", "-", "udp src port 53"],
@@ -367,8 +485,7 @@ def read_dns():
             head = f.read(24)
             if len(head) == 24:
                 linktype = struct.unpack("<I", head[20:24])[0]
-                offset = {113: 16, 276: 20}.get(linktype)      # LINUX_SLL, LINUX_SLL2
-                while offset is not None:
+                while linktype in (113, 276):                  # LINUX_SLL, LINUX_SLL2
                     h = f.read(16)
                     if len(h) < 16:
                         break
@@ -376,15 +493,8 @@ def read_dns():
                     pkt = f.read(length)
                     if len(pkt) < length:
                         break
-                    ipp = pkt[offset:]
-                    if not ipp:
-                        continue
-                    v = ipp[0] >> 4
-                    udp = (ipp[0] & 0x0F) * 4 if v == 4 else 40 if v == 6 else None
-                    if udp is None:
-                        continue
                     try:
-                        dns_answer(ipp[udp + 8:])
+                        dns_packet(pkt, linktype)
                     except Exception:
                         pass
         finally:
@@ -395,18 +505,23 @@ def read_dns():
 
 
 # --- housekeeping ---------------------------------------------------------------------------------
+def status():
+    s = dict(counters)
+    s["t"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    s["dns_names"] = len(names)
+    s["resolvers"] = sorted(resolvers)
+    s["probe_alive"] = os.path.exists(f"/proc/{counters.get('probe_pid', 0)}")
+    s["dns_alive"] = os.path.exists(f"/proc/{counters.get('dns_pid', 0)}")
+    return s
+
+
 def heartbeat():
     """Every 30 s writes status.json: it is what the report checks to know the recorder is alive."""
-    last_sweep = 0
+    last_sweep = last_resolvers = 0
     stop.wait(3)        # first status after probe and tcpdump started, or it would say "not running"
     while not stop.is_set():
-        s = dict(counters)
-        s["t"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-        s["dns_names"] = len(names)
-        s["probe_alive"] = os.path.exists(f"/proc/{counters.get('probe_pid', 0)}")
-        s["dns_alive"] = os.path.exists(f"/proc/{counters.get('dns_pid', 0)}")
         try:
-            write_whole("status.json", s)
+            write_whole("status.json", status())
             # DNS names on disk: after a restart, answers already cached by the local resolver do not
             # cross the network again, and addresses would stay without a name
             with lock:
@@ -415,6 +530,10 @@ def heartbeat():
         except OSError as e:
             print("heartbeat:", repr(e), file=sys.stderr, flush=True)
         now = time.time()
+        if now - last_resolvers > 300:
+            last_resolvers = now
+            resolvers.clear()
+            resolvers.update(load_resolvers())
         if now - last_sweep > 3600:
             last_sweep = now
             with lock:
@@ -434,6 +553,7 @@ def main():
     if os.geteuid() != 0:
         sys.exit("egress_recorder.py needs root (BPF and packet capture)")
     open_log_dir()
+    resolvers.update(load_resolvers())
     try:
         fd = os.open("dns-names.json", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
         with os.fdopen(fd) as f:
@@ -451,6 +571,9 @@ def main():
         with lock:
             copy = dict(names)
         write_whole("dns-names.json", copy)
+        final = status()
+        final.update(probe_alive=False, dns_alive=False, stopped=final["t"])   # the report says "stopped"
+        write_whole("status.json", final)
     except OSError:
         pass
 

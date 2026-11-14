@@ -1,7 +1,8 @@
 {
   "_": [
     "What egress_report.py watches and where each one may go on the internet. The recorder logs everything; this file only decides the verdict.",
-    "'match': regular expressions searched in the fields of a log line (unit, container, image, exe, cwd, script, process, comm). All must match. The first entry that matches wins, so put specific entries first.",
+    "'match': regular expressions searched in the fields of a log line (unit, container, image, exe, cwd, script, process, comm). All must match. The first entry that matches wins, so put specific entries first. 'script' and 'process' also match the parents of the process, so a tool an agent spawns is judged as the agent.",
+    "Prefer 'unit' and 'container': the kernel reports the cgroup with the connection itself. The other fields are read from /proc just after, and a process that exits at once loses them.",
     "  unit = systemd unit or scope; container/image = Docker container name and image; script = program path from the command line (never other arguments); process = process name; comm = thread name.",
     "'allow': DNS names (subdomains included) or CIDR networks. An empty list means it must never go online.",
     "'watch': true = goes online by design, to addresses chosen by a model (an agent with a web tool): listed in the report, never alerts.",
@@ -30,8 +31,8 @@
     {"name": "Open WebUI", "match": {"container": "^open-webui$"},
      "allow": [],
      "note": "OFFLINE_MODE=true stops version checks and model downloads"},
-    {"name": "My agent with a web tool", "match": {"script": "(^|/)my-agent\\.py$"},
+    {"name": "My agent with a web tool", "match": {"unit": "^my-agent\\.service$"},
      "watch": true, "allow": [],
-     "note": "example: an agent that browses addresses chosen by the model. This is the channel of the late-2026 Qwen reports, review it in the report"}
+     "note": "example: an agent that browses addresses chosen by the model, run as its own unit (systemd-run --unit=my-agent ...) so that every tool it spawns shares its cgroup. This is the channel of the late-2026 Qwen reports: review it in the report"}
   ]
 }

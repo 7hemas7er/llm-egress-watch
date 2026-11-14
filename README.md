@@ -72,6 +72,20 @@ network ─DNS answers (udp src port 53)─────────────�
 The recorder sees containers too, because they share the host kernel. Docker containers are named
 from `/var/lib/docker`; Podman containers show their id.
 
+Things a misbehaving process could try, and what stops them:
+
+- **A fake DNS answer** ("ollama.com is my address") to make its own traffic look expected. Answers
+  are trusted only from the resolvers in `/etc/resolv.conf` and `/run/systemd/resolve/resolv.conf`
+  (or loopback, the local stub), and never from a container bridge or veth. Docker grants
+  containers `CAP_NET_RAW`, so they can forge packets on their own interface.
+- **Its own DNS server**, for answers or to smuggle data out in queries. Port 53 is recorded like any
+  other port, except towards the configured resolvers.
+- **"Harmless" UDP ports.** getaddrinfo opens UDP sockets towards port 0 (glibc) or 65535 (musl) to
+  sort addresses. They are recorded anyway, because a connected UDP socket can send data to port 0.
+- **A child process** (curl, a shell) doing the talking for an agent. `script` and `process` matches
+  also apply to the parents of the process, and the cgroup is shared by everything a unit or container
+  starts.
+
 ## Requirements
 
 - Linux with BTF (`/sys/kernel/btf/vmlinux`) and kprobes. Tested on Ubuntu 24.04, kernel 6.17,
@@ -128,7 +142,10 @@ line there to be alerted again.
 - `match` holds regular expressions on the fields of a log line: `unit` (systemd unit or scope),
   `container`, `image`, `exe`, `cwd`, `script` (program path from the command line), `process`
   (process name) and `comm` (thread name). All of them must match. The first entry that matches
-  wins, so put specific entries first.
+  wins, so put specific entries first. `script` and `process` also match the parents of the process.
+- **Prefer `unit` and `container`.** The kernel reports the cgroup together with the connection.
+  The other fields are read from `/proc` a moment later, and a process that exits at once loses
+  them. Run agents as their own unit (`systemd-run --unit=my-agent ...`) or in a container.
 - `allow` holds DNS names, which also cover their subdomains, or CIDR networks. An empty list means
   "must never go online".
 - `watch: true` is for agents that browse by design: they are listed, never alerted.
@@ -162,6 +179,17 @@ as a public IPv6 LAN prefix).
 - A UDP `sendto()` without `connect()` is not seen. A UDP `connect()` records an intention, not
   proof that a packet left: curl and browsers do it towards :443 just to pick an address.
 - A connection kept open and reused (HTTP keep-alive) is recorded once, when it is opened.
+- Names come from DNS and are shared by the whole host, not tied to the process that asked. They
+  are not read from TLS. On a shared CDN address, a process can resolve an allowed name and then
+  talk to a different site behind the same address (domain fronting), and it is recorded under the
+  allowed name.
+- Data hidden in DNS queries sent through the system resolver (DNS tunnelling) is not seen: the
+  resolver makes those connections, not the process.
+- A name filled in later from another line or from the DNS map is shown as *inferred* and does not
+  count towards the verdict.
+- Root, or anything holding `CAP_NET_RAW` or `CAP_BPF` on the host itself (not inside a container),
+  can blind or fool the recorder. This monitors unprivileged software; it does not defend against
+  root.
 - A name resolved with encrypted DNS inside the process (DoH, DoT) shows up as an address without a
   name, which is a signal in itself.
 - It sees where a process connects, not what it sends there. It also does not inspect what a model

@@ -140,10 +140,10 @@ def test_event_dedup_and_filters(monkeypatch):
     written = []
     monkeypatch.setattr(rec, "who", lambda pid, cg: {"unit": "ollama.service"})
     rec.seen.clear()
+    monkeypatch.setattr(rec, "resolvers", {"8.8.8.8"})
     assert rec.event("tcp", 1, 1, 0, "192.168.1.5", 443, "x", written.append) is None
     assert rec.event("udp", 1, 1, 0, "8.8.8.8", 53, "x", written.append) is None
     assert rec.event("udp", 1, 1, 0, "::ffff:8.8.8.8", 443, "x", written.append) is None
-    assert rec.event("udp", 1, 1, 0, "8.8.8.8", 65535, "x", written.append) is None
     assert rec.event("tcp", 1, 1, 0, "8.8.8.8", 443, "x", written.append)["ip"] == "8.8.8.8"
     assert rec.event("tcp", 1, 1, 0, "8.8.8.8", 443, "x", written.append) is None
     assert len(written) == 1
@@ -189,3 +189,70 @@ def test_deferred_write_gets_late_dns_name(monkeypatch):
     rec.names["9.9.9.9"] = ("dns.quad9.net", time.time())
     rec.flush(everything=True)
     assert out and out[0]["name"] == "dns.quad9.net"
+
+
+def test_dns_to_other_servers_and_probe_ports_are_recorded(monkeypatch):
+    out = []
+    monkeypatch.setattr(rec, "who", lambda pid, cg: {"unit": "x.service"})
+    monkeypatch.setattr(rec, "resolvers", {"1.1.1.1"})
+    rec.seen.clear()
+    assert rec.event("udp", 1, 1, 0, "1.1.1.1", 53, "x", out.append) is None
+    assert rec.event("tcp", 1, 1, 0, "1.1.1.1", 53, "x", out.append) is None
+    assert rec.event("udp", 1, 1, 0, "9.9.9.9", 53, "x", out.append)["port"] == 53      # a DNS server of its own
+    assert rec.event("udp", 1, 1, 0, "9.9.9.9", 0, "x", out.append)["port"] == 0        # can carry data
+    assert rec.event("udp", 1, 1, 0, "9.9.9.9", 65535, "x", out.append)["port"] == 65535
+    assert len(out) == 3
+
+
+def _dns_response(name, ip):
+    q = b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\0" + struct.pack("!HH", 1, 1)
+    a = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + bytes(int(x) for x in ip.split("."))
+    return struct.pack("!HHHHHH", 7, 0x8180, 1, 1, 0, 0) + q + a
+
+
+def _sll2(ifindex, src, payload):
+    udp = struct.pack("!HHHH", 53, 40000, 8 + len(payload), 0) + payload
+    ip = bytes([0x45, 0]) + struct.pack("!H", 20 + len(udp)) + bytes(8) + bytes(int(x) for x in src.split(".")) + bytes([10, 0, 0, 1])
+    return struct.pack("!HHIHBB", 0x0800, 0, ifindex, 1, 0, 6) + bytes(8) + ip + udp
+
+
+def test_dns_answers_are_trusted_only_from_resolvers_on_host_interfaces(monkeypatch):
+    monkeypatch.setattr(rec, "resolvers", {"192.168.1.1"})
+    monkeypatch.setattr(rec, "ifname", lambda i: {1: "lo", 2: "eth0", 3: "veth1234", 4: "docker0"}.get(i, ""))
+    rec.names.clear()
+    good = _dns_response("ollama.com", "34.1.2.3")
+    assert rec.dns_packet(_sll2(2, "192.168.1.1", good), 276) == [("34.1.2.3", "ollama.com")]
+    assert rec.dns_packet(_sll2(1, "127.0.0.53", good), 276) == [("34.1.2.3", "ollama.com")]
+    forged = _dns_response("ollama.com", "6.6.6.6")
+    assert rec.dns_packet(_sll2(3, "192.168.1.1", forged), 276) == []      # from a container veth
+    assert rec.dns_packet(_sll2(4, "127.0.0.53", forged), 276) == []       # from a bridge
+    assert rec.dns_packet(_sll2(2, "8.8.8.8", forged), 276) == []          # not a configured resolver
+    assert "6.6.6.6" not in rec.names
+
+
+def test_parents_and_inherited_match():
+    import subprocess
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
+    try:
+        time.sleep(0.2)
+        ps = rec.parents(child.pid)
+        assert ps and ps[0]["process"] == rec.stat_of(os.getpid())[0]
+    finally:
+        child.kill()
+    es = entries({"name": "agent", "match": {"script": "(^|/)my-agent\\.py$"}, "allow": ["example.org"]})
+    tool = {"process": "curl", "unit": "session-1.scope", "ip": "1.2.3.4", "name": "evil.example.net",
+            "parents": [{"process": "bash"}, {"process": "python3", "script": "/opt/my-agent.py"}]}
+    assert rep.judge(tool, es)[:2] == ("agent", rep.UNEXPECTED)
+
+
+def test_inferred_names_do_not_decide_the_verdict(tmp_path):
+    now = time.strftime("%Y-%m-%dT%H:%M:%S")
+    lines = [{"t": now, "proto": "tcp", "ip": "1.2.3.4", "port": 443, "unit": "ollama.service", "name": "ollama.com"},
+             {"t": now, "proto": "tcp", "ip": "1.2.3.4", "port": 443, "unit": "evil.service"}]
+    (tmp_path / (now[:10] + ".jsonl")).write_text("".join(json.dumps(x) + "\n" for x in lines))
+    rows = rep.read_log(str(tmp_path), 1)
+    assert rows[1].get("name") is None and rows[1]["name_inferred"] == "ollama.com"
+    es = entries({"name": "evil", "match": {"unit": "^evil"}, "allow": ["ollama.com"]})
+    assert rep.judge(rows[1], es)[1] == rep.UNEXPECTED
+    groups = rep.group(rows, es, False)
+    assert [k for k in groups] == [("evil", "ollama.com", rep.UNEXPECTED)] and groups[("evil", "ollama.com", rep.UNEXPECTED)]["inferred"]
