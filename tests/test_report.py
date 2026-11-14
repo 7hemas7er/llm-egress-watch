@@ -210,23 +210,28 @@ def _dns_response(name, ip):
     return struct.pack("!HHHHHH", 7, 0x8180, 1, 1, 0, 0) + q + a
 
 
-def _sll2(ifindex, src, payload):
+def _sll2(ifindex, src, payload, pkttype=0):
     udp = struct.pack("!HHHH", 53, 40000, 8 + len(payload), 0) + payload
     ip = bytes([0x45, 0]) + struct.pack("!H", 20 + len(udp)) + bytes(8) + bytes(int(x) for x in src.split(".")) + bytes([10, 0, 0, 1])
-    return struct.pack("!HHIHBB", 0x0800, 0, ifindex, 1, 0, 6) + bytes(8) + ip + udp
+    return struct.pack("!HHIHBB", 0x0800, 0, ifindex, 1, pkttype, 6) + bytes(8) + ip + udp
 
 
 def test_dns_answers_are_trusted_only_from_resolvers_on_host_interfaces(monkeypatch):
     monkeypatch.setattr(rec, "resolvers", {"192.168.1.1"})
-    monkeypatch.setattr(rec, "ifname", lambda i: {1: "lo", 2: "eth0", 3: "veth1234", 4: "docker0"}.get(i, ""))
+    monkeypatch.setattr(rec, "trusted_ifaces", {"lo", "eth0"})
+    monkeypatch.setattr(rec, "ifname", lambda i: {1: "lo", 2: "eth0", 3: "veth1234", 4: "docker0", 5: "mynet0"}.get(i, ""))
     rec.names.clear()
     good = _dns_response("ollama.com", "34.1.2.3")
     assert rec.dns_packet(_sll2(2, "192.168.1.1", good), 276) == [("34.1.2.3", "ollama.com")]
     assert rec.dns_packet(_sll2(1, "127.0.0.53", good), 276) == [("34.1.2.3", "ollama.com")]
     forged = _dns_response("ollama.com", "6.6.6.6")
-    assert rec.dns_packet(_sll2(3, "192.168.1.1", forged), 276) == []      # from a container veth
-    assert rec.dns_packet(_sll2(4, "127.0.0.53", forged), 276) == []       # from a bridge
-    assert rec.dns_packet(_sll2(2, "8.8.8.8", forged), 276) == []          # not a configured resolver
+    assert rec.dns_packet(_sll2(3, "192.168.1.1", forged), 276) == []              # container veth
+    assert rec.dns_packet(_sll2(4, "127.0.0.53", forged), 276) == []               # docker bridge
+    assert rec.dns_packet(_sll2(5, "192.168.1.1", forged), 276) == []              # custom-named bridge
+    assert rec.dns_packet(_sll2(9, "192.168.1.1", forged), 276) == []              # unknown interface
+    assert rec.dns_packet(_sll2(2, "192.168.1.1", forged, pkttype=4), 276) == []   # leaving the uplink
+    assert rec.dns_packet(_sll2(2, "8.8.8.8", forged), 276) == []                  # not a resolver
+    assert rec.dns_packet(_sll2(2, "192.168.1.1", forged)[4:], 113) == []          # no interface info
     assert "6.6.6.6" not in rec.names
 
 

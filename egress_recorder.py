@@ -24,11 +24,17 @@ Environment:
   EGRESS_PROBE           path of the bpftrace program, default connect.bt next to this file
   EGRESS_RESOLVERS       extra comma-separated DNS servers to trust, besides those in /etc/resolv.conf
                          and /run/systemd/resolve/resolv.conf
+  EGRESS_TRUSTED_IFACES  extra comma-separated interfaces where DNS answers are trusted, besides lo,
+                         the interfaces of the default routes and those that lead to the resolvers
 
-DNS answers are trusted only when they come from a configured resolver (or loopback, the local stub)
-and arrive on an interface that is not a container bridge or veth: a container can forge packets on
-its own interface (Docker grants CAP_NET_RAW by default), so a fake "ollama.com = my address" answer
-must not be able to rename its own traffic. Connections to port 53 are recorded like any other,
+DNS answers are trusted only when all of this holds: the capture says on which interface the packet
+was seen (LINUX_SLL2), the interface is on the trusted list (never a container bridge or veth, never
+an unknown one), the packet is incoming and addressed to this host, and it comes from a configured
+resolver or from loopback (the local stub). A container can forge packets on its own interface
+(Docker grants CAP_NET_RAW by default) and, since masquerading rewrites only its own subnet, can even
+send them out of the uplink with the resolver's address as source: those leave as outgoing packets.
+Answers are not matched to the queries that asked for them, so someone who can inject packets on the
+LAN from outside this host can still forge names. Connections to port 53 are recorded like any other,
 except those to the configured resolvers: a process talking to a DNS server of its choice is news.
 
 Limits: a UDP sendto() without connect() is not seen; a UDP connect() states an intention, it does
@@ -67,12 +73,11 @@ NOT_INTERNET = [ipaddress.ip_network(r) for r in (
 NOT_INTERNET += [ipaddress.ip_network(r.strip(), strict=False)
                  for r in os.environ.get("EGRESS_INTERNAL_NETS", "").split(",") if r.strip()]
 
-# Interfaces where DNS answers are not trusted: container-facing bridges and veths.
-UNTRUSTED_IFACES = re.compile(r"^(docker|br-|veth|virbr|vnet|cni|flannel|podman|cali|lxc|lxd|tap|kube)")
 LOOPBACK = [ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128")]
 
 lock = threading.Lock()
 resolvers = set()      # DNS servers this host is configured to use
+trusted_ifaces = {"lo"}  # interfaces where DNS answers may arrive
 ifnames = {}           # interface index -> name
 pending = []           # (due time, record) waiting for NAME_WAIT before being written
 names = {}             # ip -> (name asked to DNS, when)
@@ -113,6 +118,24 @@ def load_resolvers():
         except OSError:
             pass
     found |= {normalize(x.strip()) for x in os.environ.get("EGRESS_RESOLVERS", "").split(",") if x.strip()}
+    return found
+
+
+def route_devices(args):
+    try:
+        out = subprocess.run(["ip", "-o"] + args, capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return set(re.findall(r"\bdev (\S+)", out))
+
+
+def load_trusted_ifaces(servers):
+    found = {"lo"}
+    found |= route_devices(["route", "show", "default"]) | route_devices(["-6", "route", "show", "default"])
+    for ip in servers:
+        if not ip.startswith("127.") and ip != "::1":
+            found |= route_devices(["route", "get", ip])
+    found |= {x.strip() for x in os.environ.get("EGRESS_TRUSTED_IFACES", "").split(",") if x.strip()}
     return found
 
 
@@ -451,17 +474,18 @@ def dns_answer(d):
 
 
 def dns_packet(pkt, linktype):
-    """One captured packet: trusted only from a configured resolver or loopback, and (with SLL2, which
-    carries the interface) not from a container bridge or veth. Returns what dns_answer() returned."""
-    if linktype == 276:
-        if UNTRUSTED_IFACES.match(ifname(struct.unpack("!I", pkt[4:8])[0])):
-            counters["dns_rejected"] = counters.get("dns_rejected", 0) + 1
-            return []
-        ipp = pkt[20:]
-    else:
-        ipp = pkt[16:]
-    if not ipp:
+    """One captured packet (LINUX_SLL2). Fails closed: no interface information, an interface that is
+    not trusted, a packet that is not incoming to this host, or a source that is not a configured
+    resolver or loopback all mean "ignore". Returns what dns_answer() returned."""
+    if linktype != 276 or len(pkt) < 21:
+        counters["dns_rejected"] = counters.get("dns_rejected", 0) + 1
         return []
+    if pkt[10] != 0:                     # PACKET_HOST only; on lo every packet also shows up outgoing
+        return []
+    if ifname(struct.unpack("!I", pkt[4:8])[0]) not in trusted_ifaces:
+        counters["dns_rejected"] = counters.get("dns_rejected", 0) + 1
+        return []
+    ipp = pkt[20:]
     v = ipp[0] >> 4
     if v == 4:
         src, udp = str(ipaddress.ip_address(ipp[12:16])), (ipp[0] & 0x0F) * 4
@@ -477,7 +501,7 @@ def dns_packet(pkt, linktype):
 
 def read_dns():
     while not stop.is_set():
-        p = subprocess.Popen(["tcpdump", "-i", "any", "-U", "-n", "-s", "0", "-w", "-", "udp src port 53"],
+        p = subprocess.Popen(["tcpdump", "-y", "LINUX_SLL2", "-i", "any", "-U", "-n", "-s", "0", "-w", "-", "udp src port 53"],
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         counters["dns_pid"] = p.pid
         f = p.stdout
@@ -485,6 +509,8 @@ def read_dns():
             head = f.read(24)
             if len(head) == 24:
                 linktype = struct.unpack("<I", head[20:24])[0]
+                if linktype != 276:
+                    print(f"tcpdump gave link type {linktype}, not LINUX_SLL2: DNS names disabled", file=sys.stderr, flush=True)
                 while linktype in (113, 276):                  # LINUX_SLL, LINUX_SLL2
                     h = f.read(16)
                     if len(h) < 16:
@@ -510,6 +536,7 @@ def status():
     s["t"] = time.strftime("%Y-%m-%dT%H:%M:%S")
     s["dns_names"] = len(names)
     s["resolvers"] = sorted(resolvers)
+    s["trusted_ifaces"] = sorted(trusted_ifaces)
     s["probe_alive"] = os.path.exists(f"/proc/{counters.get('probe_pid', 0)}")
     s["dns_alive"] = os.path.exists(f"/proc/{counters.get('dns_pid', 0)}")
     return s
@@ -534,6 +561,9 @@ def heartbeat():
             last_resolvers = now
             resolvers.clear()
             resolvers.update(load_resolvers())
+            ifaces = load_trusted_ifaces(resolvers)
+            trusted_ifaces.clear()
+            trusted_ifaces.update(ifaces)
         if now - last_sweep > 3600:
             last_sweep = now
             with lock:
@@ -554,6 +584,7 @@ def main():
         sys.exit("egress_recorder.py needs root (BPF and packet capture)")
     open_log_dir()
     resolvers.update(load_resolvers())
+    trusted_ifaces.update(load_trusted_ifaces(resolvers))
     try:
         fd = os.open("dns-names.json", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
         with os.fdopen(fd) as f:
