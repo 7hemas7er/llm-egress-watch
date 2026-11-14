@@ -1,0 +1,191 @@
+import json
+import os
+import struct
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import egress_recorder as rec  # noqa: E402
+import egress_report as rep  # noqa: E402
+
+
+def entries(*items):
+    path = tempfile.mktemp(suffix=".json")
+    with open(path, "w") as f:
+        json.dump({"watched": list(items)}, f)
+    try:
+        return rep.load_watched(path)
+    finally:
+        os.unlink(path)
+
+
+# --- verdicts -------------------------------------------------------------------------------------
+def test_allow_matches_domain_and_subdomains_only():
+    e = {"allow": ["ollama.com", "10.9.0.0/16"]}
+    assert rep.allowed(e, "ollama.com", "1.2.3.4")
+    assert rep.allowed(e, "registry.ollama.com", "1.2.3.4")
+    assert not rep.allowed(e, "evilollama.com", "1.2.3.4")
+    assert not rep.allowed(e, "ollama.com.attacker.net", "1.2.3.4")
+    assert rep.allowed(e, None, "10.9.1.1")
+    assert not rep.allowed(e, None, "10.10.1.1")
+
+
+def test_judge_first_matching_entry_wins():
+    es = entries({"name": "Ollama", "match": {"unit": "^ollama\\.service$"}, "allow": ["ollama.com"]},
+                 {"name": "llama.cpp", "match": {"process": "^llama-server$"}, "allow": []},
+                 {"name": "agent", "match": {"script": "agent\\.py$"}, "watch": True, "allow": []})
+    runner = {"unit": "ollama.service", "process": "llama-server", "ip": "1.2.3.4", "name": "ollama.com"}
+    assert rep.judge(runner, es)[:2] == ("Ollama", rep.EXPECTED)
+    bad = dict(runner, name="dashscope.aliyuncs.com")
+    assert rep.judge(bad, es)[:2] == ("Ollama", rep.UNEXPECTED)
+    loose = {"unit": "session-3.scope", "process": "llama-server", "ip": "1.2.3.4"}
+    assert rep.judge(loose, es)[:2] == ("llama.cpp", rep.UNEXPECTED)
+    assert rep.judge({"script": "/opt/agent.py", "ip": "1.2.3.4"}, es)[1] == rep.WATCH
+    assert rep.judge({"process": "curl", "unit": "session-3.scope", "ip": "1.2.3.4"}, es)[:2] == ("curl", rep.UNWATCHED)
+
+
+def test_unknown_match_field_is_rejected():
+    try:
+        entries({"name": "x", "match": {"cmdline": "."}, "allow": []})
+    except SystemExit as e:
+        assert "unknown field" in str(e)
+    else:
+        raise AssertionError("expected SystemExit")
+
+
+# --- categories -----------------------------------------------------------------------------------
+def test_duplicate_names_are_rejected():
+    try:
+        entries({"name": "a", "match": {"unit": "x"}, "allow": []}, {"name": "a", "match": {"unit": "y"}, "allow": []})
+    except SystemExit as e:
+        assert "duplicate" in str(e)
+    else:
+        raise AssertionError("expected SystemExit")
+
+
+def test_category_longest_domain_then_tld():
+    cats, domains, tlds = rep.load_categories(local=[])
+    assert rep.category("dashscope.aliyuncs.com", False, domains, tlds) == "china"
+    assert rep.category("example.cn", False, domains, tlds) == "china"
+    assert rep.category("stats.vllm.ai", False, domains, tlds) == "telemetry"
+    assert rep.category("huggingface.co", False, domains, tlds) == "models"
+    assert rep.category("cdn-lfs.huggingface.co", False, domains, tlds) == "models"
+    assert rep.category("8.8.8.8", True, domains, tlds) == "unnamed"
+    assert rep.category("unknown.example", False, domains, tlds) == "other"
+    ids = [c["id"] for c in cats]
+    assert len(ids) == len(set(ids)) and "other" in ids and "unnamed" in ids
+
+
+def test_local_categories_are_merged():
+    path = tempfile.mktemp(suffix=".json")
+    with open(path, "w") as f:
+        json.dump({"categories": [{"id": "own", "domains": ["example.org"]}, {"id": "nope", "domains": ["x.y"]}]}, f)
+    try:
+        _, domains, tlds = rep.load_categories(local=[path])
+    finally:
+        os.unlink(path)
+    assert rep.category("www.example.org", False, domains, tlds) == "own"
+    assert rep.category("x.y", False, domains, tlds) == "other"
+
+
+def test_example_config_loads():
+    es = rep.load_watched(rep.EXAMPLE_CONFIG)
+    assert es and all(e["name"] for e in es)
+
+
+# --- html -----------------------------------------------------------------------------------------
+def test_html_never_contains_raw_markup_from_data():
+    evil = "</script><script>alert(1)</script>"
+    data = {"rows": [{"who": evil, "dest": "<img src=x onerror=alert(1)>"}], "x": "a & b  "}
+    page = rep.render_html(data)
+    start = page.index('<script type="application/json" id="data">') + len('<script type="application/json" id="data">')
+    end = page.index("</script>", start)
+    blob = page[start:end]
+    assert "<" not in blob and ">" not in blob and "&" not in blob
+    assert json.loads(blob) == data
+
+
+# --- recorder -------------------------------------------------------------------------------------
+def test_internal_ranges():
+    for ip in ("10.1.2.3", "192.168.0.1", "172.20.0.1", "100.100.100.100", "127.0.0.1", "::1", "fe80::1",
+               "fd7a:115c:a1e0::53", "::ffff:192.168.1.1", "224.0.0.251"):
+        assert rec.is_internal(ip), ip
+    for ip in ("1.1.1.1", "2606:4700::1111", "::ffff:8.8.8.8"):
+        assert not rec.is_internal(ip), ip
+
+
+def test_program_paths_keep_only_paths():
+    assert rec.program_paths(["python3", "/opt/agent.py", "--token", "SECRET"]) == "/opt/agent.py"
+    assert rec.program_paths(["/venv/bin/python3", "/venv/bin/vllm", "serve", "model"]) == "/venv/bin/vllm"
+    assert rec.program_paths(["curl", "-H", "Authorization: Bearer x", "https://a"]) is None
+    assert rec.program_paths(["node", "server.js"]) == "server.js"
+
+
+def test_dns_answer_parsing():
+    def name(n):
+        return b"".join(bytes([len(p)]) + p.encode() for p in n.split(".")) + b"\0"
+    q = name("Example.COM") + struct.pack("!HH", 1, 1)
+    a4 = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + bytes([93, 184, 216, 34])
+    a6 = b"\xc0\x0c" + struct.pack("!HHIH", 28, 1, 60, 16) + bytes(15) + b"\x01"
+    pkt = struct.pack("!HHHHHH", 7, 0x8180, 1, 2, 0, 0) + q + a4 + a6
+    assert rec.dns_answer(pkt) == [("93.184.216.34", "example.com"), ("::1", "example.com")]
+    query = struct.pack("!HHHHHH", 7, 0x0100, 1, 0, 0, 0) + q
+    assert rec.dns_answer(query) == []
+    assert rec.dns_answer(pkt[:20]) == []
+
+
+def test_event_dedup_and_filters(monkeypatch):
+    written = []
+    monkeypatch.setattr(rec, "who", lambda pid, cg: {"unit": "ollama.service"})
+    rec.seen.clear()
+    assert rec.event("tcp", 1, 1, 0, "192.168.1.5", 443, "x", written.append) is None
+    assert rec.event("udp", 1, 1, 0, "8.8.8.8", 53, "x", written.append) is None
+    assert rec.event("udp", 1, 1, 0, "::ffff:8.8.8.8", 443, "x", written.append) is None
+    assert rec.event("udp", 1, 1, 0, "8.8.8.8", 65535, "x", written.append) is None
+    assert rec.event("tcp", 1, 1, 0, "8.8.8.8", 443, "x", written.append)["ip"] == "8.8.8.8"
+    assert rec.event("tcp", 1, 1, 0, "8.8.8.8", 443, "x", written.append) is None
+    assert len(written) == 1
+    k = next(iter(rec.seen))
+    rec.seen[k][0] = time.time() - rec.WINDOW - 1
+    r = rec.event("tcp", 1, 1, 0, "8.8.8.8", 443, "x", written.append)
+    assert r["skipped"] == 1 and len(written) == 2
+
+
+# --- end to end on a fake log ---------------------------------------------------------------------
+def test_check_alerts_once(tmp_path, capsys):
+    log = tmp_path / "log"
+    log.mkdir()
+    now = time.strftime("%Y-%m-%dT%H:%M:%S")
+    lines = [{"t": now, "proto": "tcp", "ip": "1.2.3.4", "port": 443, "unit": "ollama.service", "name": "ollama.com"},
+             {"t": now, "proto": "tcp", "ip": "5.6.7.8", "port": 443, "unit": "ollama.service", "name": "x.aliyuncs.com", "skipped": 2}]
+    (log / (now[:10] + ".jsonl")).write_text("".join(json.dumps(x) + "\n" for x in lines))
+    (log / "status.json").write_text(json.dumps({"probe_alive": True, "dns_alive": True, "started": time.time()}))
+    cfg = tmp_path / "w.json"
+    cfg.write_text(json.dumps({"watched": [{"name": "Ollama", "match": {"unit": "^ollama\\.service$"}, "allow": ["ollama.com"]}]}))
+    base = ["--config", str(cfg), "--log-dir", str(log), "--state", str(tmp_path / "s.json")]
+    assert rep.main(base + ["--check", "--dry-run"]) == 1
+    assert rep.main(base + ["--check"]) == 1
+    assert "Ollama -> x.aliyuncs.com" in capsys.readouterr().out
+    assert rep.main(base + ["--check", "--quiet"]) == 0
+    assert capsys.readouterr().out == ""
+    assert rep.main(base + ["--html", str(tmp_path / "r.html"), "--json", str(tmp_path / "r.json")]) == 0
+    data = json.loads((tmp_path / "r.json").read_text())
+    bad = [r for r in data["rows"] if r["verdict"] == "unexpected"]
+    assert bad and bad[0]["n"] == 3 and bad[0]["cat"] == "china" and bad[0]["alerted"]
+    assert oct((tmp_path / "r.html").stat().st_mode & 0o777) == "0o600"
+
+
+def test_deferred_write_gets_late_dns_name(monkeypatch):
+    out = []
+    monkeypatch.setattr(rec, "append", out.append)
+    monkeypatch.setattr(rec, "who", lambda pid, cg: {"unit": "ollama.service"})
+    rec.seen.clear()
+    rec.names.pop("9.9.9.9", None)
+    rec.event("tcp", 1, 1, 0, "9.9.9.9", 443, "x")
+    rec.flush()
+    assert out == []                                   # still waiting for its name
+    rec.names["9.9.9.9"] = ("dns.quad9.net", time.time())
+    rec.flush(everything=True)
+    assert out and out[0]["name"] == "dns.quad9.net"

@@ -1,0 +1,35 @@
+// Probe for egress_recorder.py: one line per connect() made by any process on the host
+// (containers included: same kernel). Format: <T|U> <pid> <cgroup id> <uid> <ip> <port> <comm>
+// T = TCP connect, U = UDP connect (QUIC, DNS of Go programs). A UDP sendto() without connect() is not seen.
+// Nothing is filtered here: private networks are dropped by the recorder, so the rule lives in one place.
+kprobe:tcp_connect
+{
+  $sk = (struct sock *)arg0;
+  $fam = $sk->__sk_common.skc_family;
+  $port = bswap($sk->__sk_common.skc_dport);
+  if ($fam == 2) {
+    printf("T %d %d %d %s %d %s\n", pid, cgroup, uid, ntop($sk->__sk_common.skc_daddr), $port, comm);
+  } else if ($fam == 10) {
+    printf("T %d %d %d %s %d %s\n", pid, cgroup, uid,
+           ntop($sk->__sk_common.skc_v6_daddr.in6_u.u6_addr8), $port, comm);
+  }
+}
+
+// The double-underscore variants are what both udp_connect/udpv6_connect (newer kernels) and
+// ip4_datagram_connect/ip6_datagram_connect (older kernels) end up calling.
+kprobe:__ip4_datagram_connect
+{
+  $a = (struct sockaddr_in *)arg1;
+  if ($a->sin_family == 2) {
+    printf("U %d %d %d %s %d %s\n", pid, cgroup, uid, ntop($a->sin_addr.s_addr), bswap($a->sin_port), comm);
+  }
+}
+
+kprobe:__ip6_datagram_connect
+{
+  $b = (struct sockaddr_in6 *)arg1;
+  if ($b->sin6_family == 10) {
+    printf("U %d %d %d %s %d %s\n", pid, cgroup, uid,
+           ntop($b->sin6_addr.in6_u.u6_addr8), bswap($b->sin6_port), comm);
+  }
+}

@@ -1,0 +1,25 @@
+# Records every connection to the internet made by any process on this host (egress_recorder.py).
+# Installed by install.sh. It blocks nothing.
+[Unit]
+Description=llm-egress-watch: record internet connections of local inference engines and agents
+After=network-online.target docker.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/local/lib/llm-egress-watch/egress_recorder.py
+Restart=always
+RestartSec=10
+# Environment=EGRESS_GROUP=adm
+# Environment=EGRESS_INTERNAL_NETS=2001:db8:1234::/48
+# A recorder must never become the thing that eats the memory: systemd restarts it if it grows.
+MemoryMax=400M
+Nice=5
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+LogsDirectory=llm-egress-watch
+LogsDirectoryMode=0750
+ReadWritePaths=/var/log/llm-egress-watch
+
+[Install]
+WantedBy=multi-user.target

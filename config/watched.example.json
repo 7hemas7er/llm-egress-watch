@@ -1,0 +1,37 @@
+{
+  "_": [
+    "What egress_report.py watches and where each one may go on the internet. The recorder logs everything; this file only decides the verdict.",
+    "'match': regular expressions searched in the fields of a log line (unit, container, image, exe, cwd, script, process, comm). All must match. The first entry that matches wins, so put specific entries first.",
+    "  unit = systemd unit or scope; container/image = Docker container name and image; script = program path from the command line (never other arguments); process = process name; comm = thread name.",
+    "'allow': DNS names (subdomains included) or CIDR networks. An empty list means it must never go online.",
+    "'watch': true = goes online by design, to addresses chosen by a model (an agent with a web tool): listed in the report, never alerts.",
+    "An unexpected destination alerts once (state file of the report); if it is legitimate, add it to 'allow' with a note.",
+    "Copy this file to /etc/llm-egress-watch/watched.json and trim it to what you run."
+  ],
+  "watched": [
+    {"name": "Ollama (systemd)", "match": {"unit": "^ollama\\.service$"},
+     "allow": ["ollama.com", "ollama.ai", "cloudflarestorage.com"],
+     "note": "model pulls; recent versions also check ollama.com on their own every few hours. OLLAMA_NO_CLOUD=true turns off the cloud models. Inference itself must not go online"},
+    {"name": "Ollama (container)", "match": {"container": "^ollama"},
+     "allow": ["ollama.com", "ollama.ai", "cloudflarestorage.com"]},
+    {"name": "Ollama (desktop or manual)", "match": {"process": "^ollama$"},
+     "allow": ["ollama.com", "ollama.ai", "cloudflarestorage.com"]},
+    {"name": "vLLM", "match": {"script": "/vllm$"},
+     "allow": ["huggingface.co", "hf.co"],
+     "note": "model downloads; usage stats go to stats.vllm.ai unless VLLM_NO_USAGE_STATS=1 or DO_NOT_TRACK=1. HF_HUB_OFFLINE=1 once the weights are local"},
+    {"name": "vLLM (container)", "match": {"container": "vllm"},
+     "allow": ["huggingface.co", "hf.co"]},
+    {"name": "llama.cpp", "match": {"process": "^llama-(server|cli)$"},
+     "allow": ["huggingface.co", "hf.co"],
+     "note": "only for -hf downloads. Ollama runners have the same process name but match the Ollama entries above first"},
+    {"name": "ComfyUI", "match": {"cwd": "/ComfyUI(/|$)"},
+     "allow": [],
+     "note": "ComfyUI-Manager and some custom nodes fetch lists and code from GitHub: if you use them, allow github.com and githubusercontent.com"},
+    {"name": "Open WebUI", "match": {"container": "^open-webui$"},
+     "allow": [],
+     "note": "OFFLINE_MODE=true stops version checks and model downloads"},
+    {"name": "My agent with a web tool", "match": {"script": "(^|/)my-agent\\.py$"},
+     "watch": true, "allow": [],
+     "note": "example: an agent that browses addresses chosen by the model. This is the channel of the late-2026 Qwen reports, review it in the report"}
+  ]
+}

@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Egress report</title>
+<style>
+:root {
+  --bg: #f7f7f5; --fg: #1d1f21; --muted: #5f6368; --line: #d9d9d4; --card: #ffffff;
+  --link: #1a6a8a; --warn: #b45309; --warn-bg: #fff7ed; --accent: #1a6a8a; --bad: #b3261e;
+  --ok: #2e7d4f; --ok-bg: #edf7f0; --bad-bg: #fdecea;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #15171c; --fg: #e4e6ea; --muted: #9aa0a8; --line: #2e323a; --card: #1c1f26;
+    --link: #6cc3e0; --warn: #fbbf24; --warn-bg: #2a2214; --accent: #6cc3e0; --bad: #f28b82;
+    --ok: #6fcf97; --ok-bg: #16261c; --bad-bg: #2c1715;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #15171c; --fg: #e4e6ea; --muted: #9aa0a8; --line: #2e323a; --card: #1c1f26;
+  --link: #6cc3e0; --warn: #fbbf24; --warn-bg: #2a2214; --accent: #6cc3e0; --bad: #f28b82;
+  --ok: #6fcf97; --ok-bg: #16261c; --bad-bg: #2c1715;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg);
+  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 940px; margin: 0 auto; padding: 16px 16px 48px; }
+h1 { font-size: 1.75rem; line-height: 1.2; margin: 8px 0 4px; }
+h1.bad { color: var(--bad); }
+h2 { font-size: 1rem; margin: 32px 0 10px; }
+p { margin: 0; }
+.sub { color: var(--muted); font-size: 0.9rem; }
+.gap { margin-bottom: 10px; } .gap-top { margin-top: 12px; }
+.alert { color: var(--bad); font-size: 0.92rem; margin: 12px 0 0; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin-bottom: 10px; }
+.meta { color: var(--muted); font-size: 0.82rem; overflow-wrap: anywhere; }
+button { font: inherit; font-size: 0.85rem; color: var(--fg); background: var(--card);
+  border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+input { font: inherit; width: 100%; padding: 8px 10px; color: var(--fg); background: var(--card);
+  border: 1px solid var(--line); border-radius: 8px; margin: 0 0 10px; }
+[hidden] { display: none !important; }
+.status { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; margin: 12px 0 0;
+  color: var(--muted); font-size: 0.85rem; }
+.pill { display: inline-flex; align-items: center; gap: 6px; border-radius: 999px; padding: 2px 10px;
+  font-size: 0.8rem; font-weight: 600; background: var(--ok-bg); color: var(--ok); }
+.pill.bad { background: var(--bad-bg); color: var(--bad); }
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--line); flex: none; display: inline-block; }
+.dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); } .dot.bad { background: var(--bad); }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-top: 20px; }
+.tile { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+.tile .num { font-size: 1.9rem; font-weight: 700; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.tile .what { font-size: 0.85rem; color: var(--muted); margin-top: 2px; }
+.tile.bad { border-color: var(--bad); background: var(--bad-bg); } .tile.bad .num { color: var(--bad); }
+.tile.warn .num { color: var(--warn); } .tile.ok .num { color: var(--ok); }
+.chart { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 8px; align-items: end; }
+.day { text-align: center; min-width: 0; }
+.column { height: 96px; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; }
+.bar { width: 60%; max-width: 44px; border-radius: 4px 4px 0 0; overflow: hidden; display: flex;
+  flex-direction: column-reverse; min-height: 2px; background: var(--line); }
+.bar i { display: block; } .bar .e { background: var(--ok); } .bar .w { background: var(--warn); } .bar .u { background: var(--bad); }
+.day .n { font-size: 0.8rem; font-weight: 600; font-variant-numeric: tabular-nums; margin-bottom: 3px; }
+.day .d { font-size: 0.75rem; color: var(--muted); margin-top: 4px; white-space: nowrap; }
+.day .o { font-size: 0.7rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 0.78rem; color: var(--muted); margin-top: 12px; }
+.legend span { display: inline-flex; align-items: center; gap: 5px; }
+.list { padding: 2px 16px; }
+.list > details { border-top: 1px solid var(--line); }
+.list > details:first-child { border-top: 0; }
+.list summary { display: grid; grid-template-columns: 12px minmax(0, 1.2fr) minmax(0, 1.6fr) auto;
+  gap: 10px; align-items: center; padding: 10px 0; cursor: pointer; list-style: none; }
+.list summary::-webkit-details-marker { display: none; }
+.list .name { font-weight: 600; overflow-wrap: anywhere; }
+.list .outcome { color: var(--muted); font-size: 0.88rem; overflow-wrap: anywhere; }
+.list .outcome.bad { color: var(--bad); font-weight: 600; } .list .outcome.warn { color: var(--warn); }
+.list .when { color: var(--muted); font-size: 0.8rem; white-space: nowrap; text-align: right; }
+.list summary .when::after { content: " \25B8"; } .list details[open] summary .when::after { content: " \25BE"; }
+.inside { padding: 0 0 12px 22px; }
+.inside > .meta { margin-bottom: 8px; }
+.dest { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9rem; overflow-wrap: anywhere; }
+.conn { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; padding: 6px 0; border-top: 1px dashed var(--line); }
+.conn .meta { grid-column: 1 / -1; }
+.conn .times { font-size: 0.85rem; font-variant-numeric: tabular-nums; color: var(--muted); white-space: nowrap; }
+.conn .times b { color: var(--fg); }
+.tag { display: inline-block; font-size: 0.72rem; border: 1px solid var(--line); border-radius: 999px;
+  padding: 0 7px; margin-left: 6px; color: var(--muted); white-space: nowrap; font-family: system-ui, sans-serif; }
+.tag.bad { border-color: var(--bad); color: var(--bad); }
+.section-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin: 32px 0 10px; }
+.section-head h2 { margin: 0; }
+.toggle { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.toggle button { border: 0; border-radius: 0; background: var(--card); color: var(--muted); padding: 5px 12px; }
+.toggle button[aria-pressed="true"] { background: var(--fg); color: var(--bg); }
+.list.cat summary { grid-template-columns: 12px minmax(0, 1.4fr) minmax(0, 1fr) minmax(60px, 1.2fr) auto; }
+.count { font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; text-align: right; }
+.list summary .count::after { content: " \25B8"; font-weight: 400; color: var(--muted); }
+.list details[open] summary .count::after { content: " \25BE"; }
+.strip { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
+.strip i { display: block; height: 100%; background: var(--accent); border-radius: 4px; min-width: 2px; }
+.strip.bad i { background: var(--bad); }
+details.others > summary { cursor: pointer; font-weight: 600; margin: 32px 0 10px; }
+@media (max-width: 560px) {
+  .list summary { grid-template-columns: 12px minmax(0, 1fr) auto; }
+  .list .outcome { grid-column: 2 / -1; grid-row: 2; }
+  .list.cat summary { grid-template-columns: 12px minmax(0, 1fr) auto; }
+  .list.cat .outcome { grid-column: 2 / 3; grid-row: 2; }
+  .list.cat .strip { grid-column: 2 / -1; grid-row: 3; }
+  .tiles { grid-template-columns: 1fr 1fr; }
+}
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title">Egress report</h1>
+  <p class="sub" id="subtitle"></p>
+  <p class="alert" id="alert" hidden></p>
+  <div id="content"></div>
+</main>
+<script type="application/json" id="data">__EGRESS_DATA__</script>
+<script>
+/* Process names and destinations come from the network: they are written with textContent only, never as HTML. */
+(function () {
+  "use strict";
+  var d = JSON.parse(document.getElementById("data").textContent);
+  var open = {}, filter = "", scope = "";
+
+  function $(id) { return document.getElementById(id); }
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text || text === 0) n.textContent = text;
+    return n;
+  }
+  function ago(iso) {
+    var ms = new Date(iso).getTime();
+    if (!iso || isNaN(ms)) return "";
+    var min = Math.round((Date.now() - ms) / 60000);
+    if (min < 2) return "just now";
+    if (min < 60) return min + " min ago";
+    var h = Math.round(min / 60);
+    if (h < 24) return h === 1 ? "an hour ago" : h + " hours ago";
+    var days = Math.round(h / 24);
+    return days === 1 ? "yesterday" : days + " days ago";
+  }
+  function num(n) { return Number(n || 0).toLocaleString(); }
+  function plural(n, one, many) { return num(n) + " " + (n === 1 ? one : many); }
+  function sum(rows) { return rows.reduce(function (t, r) { return t + r.n; }, 0); }
+  function latest(rows) { return rows.reduce(function (t, r) { return r.last > t ? r.last : t; }, ""); }
+
+  function tile(n, what, cls) {
+    var t = el("div", "tile" + (cls ? " " + cls : ""));
+    t.appendChild(el("p", "num", num(n)));
+    t.appendChild(el("p", "what", what));
+    return t;
+  }
+  function conn(r, extraMeta) {
+    var c = el("div", "conn");
+    var name = el("span", "dest", r.dest);
+    if (r.unnamed) name.appendChild(el("span", "tag", "no DNS name"));
+    if (r.bad || r.verdict === "unexpected") name.appendChild(el("span", "tag bad", r.alerted ? "unexpected, already alerted" : "unexpected"));
+    c.appendChild(name);
+    var t = el("span", "times");
+    t.appendChild(el("b", null, num(r.n)));
+    t.appendChild(document.createTextNode(r.n === 1 ? " time" : " times"));
+    c.appendChild(t);
+    c.appendChild(el("p", "meta", (extraMeta ? [extraMeta] : []).concat([r.ports.join(", "),
+      "first " + ago(r.first), "last " + ago(r.last)]).join(" · ")));
+    return c;
+  }
+  /* A row that opens: dot, name, outcome, right-hand text. The key remembers what was open across redraws. */
+  function row(key, dot, name, outcome, outcomeCls, right, rightCls, fill, openByDefault, extra) {
+    var det = el("details");
+    det.open = key in open ? open[key] : !!openByDefault;
+    det.addEventListener("toggle", function () { open[key] = det.open; });
+    var s = el("summary");
+    s.appendChild(el("span", "dot " + dot));
+    s.appendChild(el("span", "name", name));
+    s.appendChild(el("span", "outcome " + outcomeCls, outcome));
+    if (extra) s.appendChild(extra);
+    s.appendChild(el("span", rightCls, right));
+    det.appendChild(s);
+    var inside = el("div", "inside");
+    fill(inside);
+    det.appendChild(inside);
+    return det;
+  }
+
+  function chart(days) {
+    var max = 1;
+    days.forEach(function (g) { max = Math.max(max, g.expected + g.watch + g.unexpected); });
+    var c = el("article", "card");
+    var ch = el("div", "chart");
+    days.forEach(function (g) {
+      var tot = g.expected + g.watch + g.unexpected;
+      var col = el("div", "day");
+      var column = el("div", "column");
+      column.appendChild(el("p", "n", tot ? num(tot) : ""));
+      var b = el("div", "bar");
+      b.style.height = Math.round(tot / max * 70) + "px";
+      [["e", g.expected], ["w", g.watch], ["u", g.unexpected]].forEach(function (x) {
+        if (!x[1]) return;
+        var i = el("i", x[0]);
+        i.style.flex = x[1] + " 0 0";
+        b.appendChild(i);
+      });
+      column.appendChild(b);
+      col.appendChild(column);
+      col.appendChild(el("p", "d", new Date(g.day + "T12:00:00").toLocaleDateString(undefined, { weekday: "short", day: "numeric" })));
+      col.appendChild(el("p", "o", "+" + num(g.other)));
+      col.title = g.day + ": " + g.expected + " expected, " + g.watch + " to review, " + g.unexpected + " unexpected; " + g.other + " by other processes";
+      ch.appendChild(col);
+    });
+    c.appendChild(ch);
+    var l = el("p", "legend");
+    [["ok", "expected"], ["warn", "to review"], ["bad", "unexpected"]].forEach(function (x) {
+      var s = el("span");
+      s.appendChild(el("span", "dot " + x[0]));
+      s.appendChild(document.createTextNode(x[1]));
+      l.appendChild(s);
+    });
+    l.appendChild(el("span", null, "+n: connections by other processes"));
+    c.appendChild(l);
+    return c;
+  }
+
+  function draw() {
+    var byEntry = {}, others = [];
+    d.rows.forEach(function (r) {
+      if (r.verdict === "unwatched") { others.push(r); return; }
+      (byEntry[r.who] = byEntry[r.who] || []).push(r);
+    });
+    var rank = { unexpected: 0, watch: 1, expected: 2 };
+    var entries = d.watched.map(function (w, i) {
+      var rows = (byEntry[w.name] || []).slice().sort(function (a, b) { return rank[a.verdict] - rank[b.verdict] || b.n - a.n; });
+      var bad = rows.filter(function (r) { return r.verdict === "unexpected"; });
+      return { w: w, rows: rows, bad: bad, order: i,
+        grade: bad.length ? 0 : (rows.length && w.watch ? 1 : (rows.length ? 2 : 3)) };
+    }).sort(function (a, b) { return a.grade - b.grade || a.order - b.order; });
+
+    var nBad = 0, nWatch = 0, nOk = 0, silent = 0;
+    entries.forEach(function (x) {
+      nBad += x.bad.length;
+      if (x.grade === 1) nWatch += x.rows.length;
+      if (x.grade !== 1) nOk += x.rows.length - x.bad.length;
+      if (x.grade === 3) silent++;
+    });
+
+    var t = $("title");
+    t.textContent = nBad === 0 ? "No unexpected egress" : (nBad === 1 ? "One unexpected destination" : nBad + " unexpected destinations");
+    t.className = nBad ? "bad" : "";
+    $("subtitle").textContent = "Where local inference engines and agents connected on the internet in the last " + d.days + " days.";
+    var reason = d.recorder.alive ? "" : "The recorder is not running: " + d.recorder.reason;
+    $("alert").textContent = reason;
+    $("alert").hidden = !reason;
+
+    var where = $("content"), s;
+    while (where.firstChild) where.removeChild(where.firstChild);
+
+    var st = el("p", "status");
+    var p = el("span", "pill" + (d.recorder.alive ? "" : " bad"));
+    p.appendChild(el("span", "dot " + (d.recorder.alive ? "ok" : "bad")));
+    p.appendChild(document.createTextNode(d.recorder.alive ? "Recorder running" : "Recorder stopped"));
+    st.appendChild(p);
+    if (d.recorder.since) st.appendChild(el("span", null, "since its last start (" + ago(d.recorder.since) + ") " +
+      num(d.recorder.connections) + " connections seen, " + num(d.recorder.internet) + " to the internet"));
+    st.appendChild(el("span", null, "snapshot taken " + ago(d.generated)));
+    where.appendChild(st);
+    if (d.recorder.first_record && (Date.now() - new Date(d.recorder.first_record).getTime()) < d.days * 86400000 - 3600000)
+      where.appendChild(el("p", "sub gap-top", "The log starts " + ago(d.recorder.first_record) +
+        ": earlier days are empty because nothing was recording, not because nothing went out."));
+
+    var ts = el("div", "tiles");
+    ts.appendChild(tile(nBad, nBad === 1 ? "unexpected destination" : "unexpected destinations", nBad ? "bad" : "ok"));
+    ts.appendChild(tile(nWatch, "to review (agents on the web)", nWatch ? "warn" : ""));
+    ts.appendChild(tile(nOk, nOk === 1 ? "expected destination" : "expected destinations", ""));
+    ts.appendChild(tile(silent, "watched, never online, of " + d.watched.length, ""));
+    where.appendChild(ts);
+
+    s = el("section");
+    s.appendChild(el("h2", null, "Connections by watched processes, per day"));
+    s.appendChild(chart(d.per_day || []));
+    where.appendChild(s);
+
+    s = el("section");
+    s.appendChild(el("h2", null, "Watched"));
+    var list = el("article", "card list");
+    entries.forEach(function (x) {
+      var w = x.w, dot, outcome, cls = "";
+      if (x.grade === 0) { dot = "bad"; cls = "bad"; outcome = plural(x.bad.length, "unexpected destination", "unexpected destinations"); }
+      else if (x.grade === 1) { dot = "warn"; cls = "warn"; outcome = plural(x.rows.length, "destination", "destinations") + " to review"; }
+      else if (x.grade === 2) { dot = "ok"; outcome = x.rows.length === 1 ? "1 destination, expected" : num(x.rows.length) + " destinations, all expected"; }
+      else { dot = ""; outcome = w.watch ? "nothing in this period" : (w.allow.length ? "never online" : "never online, as it should"); }
+      list.appendChild(row("w:" + w.name, dot, w.name, outcome, cls, x.rows.length ? ago(latest(x.rows)) : "", "when", function (inside) {
+        if (w.note) inside.appendChild(el("p", "meta", w.note));
+        inside.appendChild(el("p", "meta", w.watch ? "Goes online by design, to addresses chosen by a model: no alerts, review it here."
+          : (w.allow.length ? "Allowed: " + w.allow.join(", ") : "Must never go online: any destination raises an alert.")));
+        x.rows.forEach(function (r) { inside.appendChild(conn(r)); });
+      }, x.grade === 0));
+    });
+    s.appendChild(list);
+    where.appendChild(s);
+
+    /* Destinations by category, with a counter: the same destination summed across everyone who went there. */
+    (function () {
+      var anyWatched = d.rows.some(function (r) { return r.verdict !== "unwatched"; });
+      if (!scope) scope = anyWatched ? "watched" : "all";
+      var head = el("div", "section-head");
+      head.appendChild(el("h2", null, "Destinations by category"));
+      var tg = el("div", "toggle");
+      [["watched", "Watched"], ["all", "Whole host"]].forEach(function (x) {
+        var b = el("button", null, x[1]);
+        b.type = "button";
+        b.setAttribute("aria-pressed", scope === x[0] ? "true" : "false");
+        b.addEventListener("click", function () { scope = x[0]; draw(); });
+        tg.appendChild(b);
+      });
+      head.appendChild(tg);
+      where.appendChild(head);
+
+      var dests = {}, total = 0;
+      d.rows.forEach(function (r) {
+        if (scope === "watched" && r.verdict === "unwatched") return;
+        var x = dests[r.dest] || (dests[r.dest] = { dest: r.dest, cat: r.cat, n: 0, who: [], first: r.first, last: "",
+          unnamed: r.unnamed, bad: false, alerted: true, ports: [] });
+        x.n += r.n; total += r.n;
+        if (x.who.indexOf(r.who) < 0) x.who.push(r.who);
+        if (r.last > x.last) x.last = r.last;
+        if (r.first < x.first) x.first = r.first;
+        if (r.verdict === "unexpected") { x.bad = true; x.alerted = x.alerted && r.alerted; }
+        r.ports.forEach(function (p) { if (x.ports.indexOf(p) < 0) x.ports.push(p); });
+      });
+      var byCat = {}, max = 1;
+      Object.keys(dests).forEach(function (k) { (byCat[dests[k].cat] = byCat[dests[k].cat] || []).push(dests[k]); });
+      var cats = (d.categories || []).filter(function (c) { return byCat[c.id]; }).map(function (c) {
+        var rows = byCat[c.id].sort(function (a, b) { return b.n - a.n; });
+        var n = sum(rows);
+        max = Math.max(max, n);
+        return { c: c, rows: rows, n: n };
+      }).sort(function (a, b) { return (b.c.attention ? 1 : 0) - (a.c.attention ? 1 : 0) || b.n - a.n; });
+      if (!cats.length) {
+        where.appendChild(el("p", "sub", scope === "watched" ? "No watched process went online in this period." : "Nothing went online in this period."));
+        return;
+      }
+      where.appendChild(el("p", "sub gap", plural(Object.keys(dests).length, "destination", "destinations") + ", " +
+        plural(total, "connection", "connections") + ". Classified by DNS name with local rules; categories worth a look come first."));
+      var cl = el("article", "card list cat");
+      cats.forEach(function (x) {
+        var strip = el("span", "strip" + (x.c.attention ? " bad" : ""));
+        var fillBar = el("i");
+        fillBar.style.width = Math.max(1, Math.round(x.n / max * 100)) + "%";
+        strip.appendChild(fillBar);
+        cl.appendChild(row("c:" + scope + ":" + x.c.id, x.c.attention ? "bad" : "ok", x.c.name,
+          plural(x.rows.length, "destination", "destinations"), "", num(x.n), "count", function (inside) {
+            x.rows.slice(0, 150).forEach(function (r) {
+              inside.appendChild(conn(r, r.who.slice(0, 6).join(", ") + (r.who.length > 6 ? " and " + (r.who.length - 6) + " more" : "")));
+            });
+            if (x.rows.length > 150) inside.appendChild(el("p", "meta", "…and " + (x.rows.length - 150) + " more."));
+          }, false, strip));
+      });
+      where.appendChild(cl);
+    })();
+
+    if (others.length) {
+      var groups = {}, names = [];
+      others.forEach(function (r) { if (!groups[r.who]) { groups[r.who] = []; names.push(r.who); } groups[r.who].push(r); });
+      names.sort(function (a, b) { return sum(groups[b]) - sum(groups[a]); });
+      var det = el("details", "others");
+      det.open = !!open.others;
+      det.addEventListener("toggle", function () { open.others = det.open; });
+      det.appendChild(el("summary", null, "Other processes, not watched (" + names.length + ")"));
+      det.appendChild(el("p", "sub gap", "Everything else on the host: browsers, updates, containers. It is here to spot an engine missing from watched.json."));
+      var search = el("input");
+      search.type = "search";
+      search.placeholder = "Filter by process or destination";
+      search.setAttribute("aria-label", "Filter by process or destination");
+      search.value = filter;
+      var ol = el("article", "card list");
+      var refill = function () {
+        while (ol.firstChild) ol.removeChild(ol.firstChild);
+        var q = filter.toLowerCase(), shown = 0;
+        names.forEach(function (name) {
+          var rows = groups[name].filter(function (r) {
+            return !q || name.toLowerCase().indexOf(q) >= 0 || r.dest.toLowerCase().indexOf(q) >= 0; });
+          if (!rows.length) return;
+          shown++;
+          rows.sort(function (a, b) { return b.n - a.n; });
+          ol.appendChild(row("o:" + name, "", name, plural(rows.length, "destination", "destinations") + " · " +
+            plural(sum(rows), "connection", "connections"), "", ago(latest(rows)), "when", function (inside) {
+              rows.slice(0, 80).forEach(function (r) { inside.appendChild(conn(r)); });
+            }, false));
+        });
+        if (!shown) ol.appendChild(el("p", "meta", "No process matches."));
+      };
+      search.addEventListener("input", function () { filter = search.value.trim(); refill(); });
+      refill();
+      det.appendChild(search);
+      det.appendChild(ol);
+      where.appendChild(det);
+    }
+  }
+
+  draw();
+})();
+</script>
+</body>
+</html>
