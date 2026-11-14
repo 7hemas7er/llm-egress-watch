@@ -74,10 +74,17 @@ from `/var/lib/docker`; Podman containers show their id.
 
 Things a misbehaving process could try, and what stops them:
 
-- **A fake DNS answer** ("ollama.com is my address") to make its own traffic look expected. Answers
-  are trusted only from the resolvers in `/etc/resolv.conf` and `/run/systemd/resolve/resolv.conf`
-  (or loopback, the local stub), and never from a container bridge or veth. Docker grants
-  containers `CAP_NET_RAW`, so they can forge packets on their own interface.
+- **A fake DNS answer** ("ollama.com is my address") to make its own traffic look expected. An
+  answer is trusted only when it is incoming and addressed to this host, comes from a configured
+  resolver (`/etc/resolv.conf`, `/run/systemd/resolve/resolv.conf`) or from the loopback stub, and
+  arrives on a trusted interface: `lo`, the default-route interfaces and the ones that lead to the
+  resolvers. Container bridges, veths, bridges with VM or container ports and unknown interfaces are
+  never trusted automatically, even when a route goes through them. Docker grants containers
+  `CAP_NET_RAW`, and a forged packet can even leave through the uplink carrying the resolver's
+  address, because masquerading rewrites only the container subnet: such a packet is outgoing, and
+  outgoing packets are ignored. If your resolver runs in a container (Pi-hole, AdGuard) or your
+  uplink is a VM bridge, the recorder says so in the journal; trust that interface on purpose with
+  `EGRESS_TRUSTED_IFACES`.
 - **Its own DNS server**, for answers or to smuggle data out in queries. Port 53 is recorded like any
   other port, except towards the configured resolvers.
 - **"Harmless" UDP ports.** getaddrinfo opens UDP sockets towards port 0 (glibc) or 65535 (musl) to
@@ -160,8 +167,10 @@ Categories live in `config/categories.json`. Add your own domains (your sites, y
 in the same format. They are merged by category id and keep private names out of the repository.
 
 Recorder settings are environment variables in the unit file: `EGRESS_LOG_DIR`, `EGRESS_GROUP`,
-`EGRESS_RETENTION_DAYS` (default 90) and `EGRESS_INTERNAL_NETS` (extra CIDRs to treat as local, such
-as a public IPv6 LAN prefix).
+`EGRESS_RETENTION_DAYS` (default 90), `EGRESS_INTERNAL_NETS` (extra CIDRs to treat as local, such
+as a public IPv6 LAN prefix), `EGRESS_RESOLVERS` (extra DNS servers to trust) and
+`EGRESS_TRUSTED_IFACES` (extra interfaces where DNS answers are trusted). `status.json` in the log
+directory lists the resolvers and interfaces in use.
 
 ## Privacy
 
@@ -187,6 +196,8 @@ as a public IPv6 LAN prefix).
   resolver makes those connections, not the process.
 - A name filled in later from another line or from the DNS map is shown as *inferred* and does not
   count towards the verdict.
+- DNS answers are not matched to the queries that asked for them. Someone who can inject packets
+  on your LAN from another machine can still forge names.
 - Root, or anything holding `CAP_NET_RAW` or `CAP_BPF` on the host itself (not inside a container),
   can blind or fool the recorder. This monitors unprivileged software; it does not defend against
   root.

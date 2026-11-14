@@ -11,6 +11,8 @@ Restart=always
 RestartSec=10
 # Environment=EGRESS_GROUP=adm
 # Environment=EGRESS_INTERNAL_NETS=2001:db8:1234::/48
+# Environment=EGRESS_TRUSTED_IFACES=br-pihole
+# Environment=EGRESS_RESOLVERS=203.0.113.53
 # A recorder must never become the thing that eats the memory: systemd restarts it if it grows.
 MemoryMax=400M
 Nice=5
