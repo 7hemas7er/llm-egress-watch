@@ -103,7 +103,7 @@ Things a misbehaving process could try, and what stops them:
 ## Install
 
 ```
-git clone https://github.com/<you>/llm-egress-watch && cd llm-egress-watch
+git clone https://github.com/7hemas7er/llm-egress-watch && cd llm-egress-watch
 sudo ./install.sh
 ```
 
