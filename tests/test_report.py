@@ -218,6 +218,24 @@ def test_name_stays_when_no_newer_answer_arrives(monkeypatch):
     assert out and out[0]["name"] == "api.example"
 
 
+def test_existing_logs_get_the_group_back(tmp_path):
+    # What systemd's LogsDirectory= leaves at start: earlier days owned by the service group, mode 600
+    for n in ("2026-01-01.jsonl", "status.json"):
+        (tmp_path / n).write_text("{}")
+        os.chmod(tmp_path / n, 0o600)
+    (tmp_path / "notes.txt").write_text("x")
+    os.chmod(tmp_path / "notes.txt", 0o600)
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        assert rec.regroup_existing(fd, os.getgid()) == 2
+        assert rec.regroup_existing(fd, -1) == 0
+    finally:
+        os.close(fd)
+    assert oct((tmp_path / "2026-01-01.jsonl").stat().st_mode & 0o777) == "0o640"
+    assert (tmp_path / "status.json").stat().st_gid == os.getgid()
+    assert oct((tmp_path / "notes.txt").stat().st_mode & 0o777) == "0o600"
+
+
 def test_dns_to_other_servers_and_probe_ports_are_recorded(monkeypatch):
     out = []
     monkeypatch.setattr(rec, "who", lambda pid, cg: {"unit": "x.service"})

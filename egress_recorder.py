@@ -333,6 +333,22 @@ def open_log_dir():
     dir_fd = os.open(LOG_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     os.fchown(dir_fd, 0, gid)
     os.fchmod(dir_fd, 0o750 if gid >= 0 else 0o700)
+    regroup_existing(dir_fd, gid)
+
+
+def regroup_existing(fd, gid):
+    """Gives the log group back to the files already in the directory. systemd's LogsDirectory= chowns the
+    whole tree to the service's user and group (root:root) at every start, and append() regroups only the
+    file it writes: the logs of earlier days stayed unreadable to the report until they aged out."""
+    if gid < 0:
+        return 0
+    n = 0
+    for e in os.scandir(fd):
+        if e.is_file(follow_symlinks=False) and e.name.endswith((".jsonl", ".json")):
+            os.chown(e.name, -1, gid, dir_fd=fd, follow_symlinks=False)
+            os.chmod(e.name, 0o640, dir_fd=fd, follow_symlinks=False)
+            n += 1
+    return n
 
 
 def open_file(name, flags):

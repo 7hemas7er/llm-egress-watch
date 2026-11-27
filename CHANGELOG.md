@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `egress_recorder.py`: at start, gives the log group (and mode 640) back to the files already in the
+  log directory. systemd's `LogsDirectory=` chowns the whole tree to the service's user and group at
+  every start, and only the file being written got the group back, so after a restart the report,
+  run as a member of the log group, failed on every earlier day until it aged out of the window.
 - `egress_recorder.py`: a line now takes the newest DNS answer for its address seen during the
   `NAME_WAIT` after the connect, instead of keeping the name found at connect time. bpftrace reports
   the connect before tcpdump hands over the answer that preceded it, so on a shared CDN address the
