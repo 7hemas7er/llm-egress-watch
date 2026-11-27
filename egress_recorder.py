@@ -40,7 +40,9 @@ except those to the configured resolvers: a process talking to a DNS server of i
 Limits: a UDP sendto() without connect() is not seen; a UDP connect() states an intention, it does
 not prove a packet left (curl and browsers do it towards :443 just to pick an address); a name
 resolved through encrypted DNS inside the process shows up as an address without a name. Names are
-host-wide, not per process. Attribution beyond the cgroup (process, script, parents) is read from
+host-wide, not per process: a line takes the newest answer for its address seen up to NAME_WAIT after
+the connect, so on a shared (CDN) address another process resolving a different site in those
+seconds can still lend it the wrong name. Attribution beyond the cgroup (process, script, parents) is read from
 /proc right after the event: a process that exits at once keeps only its cgroup and thread name.
 Root, or anything with CAP_NET_RAW or CAP_BPF on the host itself, can blind or fool the recorder.
 """
@@ -82,7 +84,7 @@ lock = threading.Lock()
 resolvers = set()      # DNS servers this host is configured to use
 trusted_ifaces = {"lo"}  # interfaces where DNS answers may arrive
 ifnames = {}           # interface index -> name
-pending = []           # (due time, record) waiting for NAME_WAIT before being written
+pending = []           # (due time, record, when its name was resolved) waiting for NAME_WAIT before being written
 names = {}             # ip -> (name asked to DNS, when)
 seen = {}              # key -> [last written, skipped]
 cgroup_paths = {}      # cgroup id (inode) -> path
@@ -358,19 +360,27 @@ def append(record):
 
 
 def defer(record):
-    """Called by event() with `lock` already held."""
-    pending.append((time.time() + NAME_WAIT, record))
+    """Called by event() with `lock` already held. Remembers how fresh the name it got was: bpftrace
+    reports the connect before tcpdump hands over the answer that preceded it, so the name event()
+    found may be left over from an earlier lookup of the same address by someone else."""
+    n = names.get(record["ip"])
+    pending.append((time.time() + NAME_WAIT, record, n[1] if n and "name" in record else 0))
 
 
 def flush(everything=False):
     """Writes the lines whose wait is over, with the DNS name if it arrived in the meantime."""
     now = time.time()
     with lock:
-        due = [r for t, r in pending if everything or t <= now]
-        pending[:] = [(t, r) for t, r in pending if not (everything or t <= now)]
-        for r in due:
-            if "name" not in r and r["ip"] in names:
-                r["name"] = names[r["ip"]][0]
+        due = [(r, nt) for t, r, nt in pending if everything or t <= now]
+        pending[:] = [(t, r, nt) for t, r, nt in pending if not (everything or t <= now)]
+        for r, nt in due:
+            # An answer that arrived during the wait is the one this connect asked for. Without this,
+            # on a shared CDN address the line kept the name of the last site anyone had resolved there
+            # (a scheduled job got blamed for a site a news reader had looked up minutes before)
+            n = names.get(r["ip"])
+            if n and ("name" not in r or n[1] > nt):
+                r["name"] = n[0]
+        due = [r for r, _ in due]
     for r in due:
         try:
             append(r)

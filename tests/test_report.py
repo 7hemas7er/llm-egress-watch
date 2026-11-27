@@ -191,6 +191,33 @@ def test_deferred_write_gets_late_dns_name(monkeypatch):
     assert out and out[0]["name"] == "dns.quad9.net"
 
 
+def test_answer_during_the_wait_replaces_a_stale_name(monkeypatch):
+    # Shared CDN address: someone resolved another site on it minutes ago, then a process looks up its
+    # own name and connects; bpftrace reports the connect before tcpdump hands over that answer
+    out = []
+    monkeypatch.setattr(rec, "append", out.append)
+    monkeypatch.setattr(rec, "who", lambda pid, cg: {"unit": "n8n.service"})
+    rec.seen.clear()
+    rec.pending.clear()
+    rec.names["104.16.0.1"] = ("news.example", time.time() - 240)
+    rec.event("tcp", 1, 1, 0, "104.16.0.1", 443, "x")
+    rec.names["104.16.0.1"] = ("api.example", time.time())
+    rec.flush(everything=True)
+    assert out and out[0]["name"] == "api.example"
+
+
+def test_name_stays_when_no_newer_answer_arrives(monkeypatch):
+    out = []
+    monkeypatch.setattr(rec, "append", out.append)
+    monkeypatch.setattr(rec, "who", lambda pid, cg: {"unit": "n8n.service"})
+    rec.seen.clear()
+    rec.pending.clear()
+    rec.names["104.16.0.2"] = ("api.example", time.time() - 30)
+    rec.event("tcp", 1, 1, 0, "104.16.0.2", 443, "x")
+    rec.flush(everything=True)
+    assert out and out[0]["name"] == "api.example"
+
+
 def test_dns_to_other_servers_and_probe_ports_are_recorded(monkeypatch):
     out = []
     monkeypatch.setattr(rec, "who", lambda pid, cg: {"unit": "x.service"})

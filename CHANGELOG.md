@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- `egress_recorder.py`: a line now takes the newest DNS answer for its address seen during the
+  `NAME_WAIT` after the connect, instead of keeping the name found at connect time. bpftrace reports
+  the connect before tcpdump hands over the answer that preceded it, so on a shared CDN address the
+  line kept the name of whatever site anyone had last resolved there, and a scheduled job got blamed
+  for a site another program had looked up minutes before. Names stay host-wide: another lookup of a
+  different site on the same address within those seconds can still mislabel a line.
+
 ## 0.1.0 - 2026-11-14
 
 First release.
